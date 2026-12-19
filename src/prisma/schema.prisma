@@ -1,0 +1,73 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum TransferStatus {
+  PENDING
+  PROCESSING
+  SETTLED
+  FAILED
+}
+
+enum EntrySide {
+  DEBIT
+  CREDIT
+}
+
+enum JobStatus {
+  PENDING
+  RETRYING
+  COMPLETED
+  DEAD_LETTER
+}
+
+model Account {
+  id        String        @id
+  currency  String        @default("ARS")
+  balance   Decimal       @default(0) @db.Decimal(18, 2)
+  entries   LedgerEntry[]
+  createdAt DateTime      @default(now())
+}
+
+model Transfer {
+  id             String         @id
+  idempotencyKey String         @unique
+  fromAccountId  String
+  toAccountId    String
+  amount         Decimal        @db.Decimal(18, 2)
+  currency       String         @default("ARS")
+  status         TransferStatus @default(PENDING)
+  attempts       Int            @default(0)
+  lastError      String?
+  entries        LedgerEntry[]
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+}
+
+model LedgerEntry {
+  id         String    @id @default(cuid())
+  transferId String
+  accountId  String
+  side       EntrySide
+  amount     Decimal   @db.Decimal(18, 2)
+  currency   String    @default("ARS")
+  transfer   Transfer  @relation(fields: [transferId], references: [id])
+  account    Account   @relation(fields: [accountId], references: [id])
+  createdAt  DateTime  @default(now())
+}
+
+model WebhookJob {
+  id         String    @id
+  eventId    String    @unique
+  transferId String
+  status     JobStatus @default(PENDING)
+  attempts   Int       @default(0)
+  maxRetries Int       @default(5)
+  lastError  String?
+  updatedAt  DateTime  @updatedAt
+}
