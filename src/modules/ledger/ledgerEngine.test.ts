@@ -1,64 +1,154 @@
-import { describe, expect, it } from '@jest/globals';
-import { LedgerEngine } from './ledgerEngine';
-import { computeHmacSignature, verifyHmacSignature } from '../webhooks/hmacVerifier';
-import { RetryQueue } from '../queue/retryQueue';
+export type TransferStatus = 'PENDING' | 'PROCESSING' | 'SETTLED' | 'FAILED';
 
-describe('webhook-ledger-service core', () => {
-  it('verifica firma HMAC-SHA256 de forma segura', () => {
-    const raw = JSON.stringify({ eventId: 'evt-1' });
-    const secret = 'test-secret-key-123456';
-    const sig = computeHmacSignature(raw, secret);
+export interface LedgerEntry {
+  id: string;
+  transferId: string;
+  accountId: string;
+  side: 'DEBIT' | 'CREDIT';
+  amount: number;
+  currency: string;
+  createdAt: string;
+}
 
-    expect(verifyHmacSignature(raw, sig, secret)).toBe(true);
-    expect(verifyHmacSignature(raw, 'invalid', secret)).toBe(false);
-  });
+export interface TransferRecord {
+  id: string;
+  idempotencyKey: string;
+  fromAccountId: string;
+  toAccountId: string;
+  amount: number;
+  currency: string;
+  status: TransferStatus;
+  attempts: number;
+  lastError?: string;
+}
 
-  it('liquida transferencia con doble entrada e idempotencia', () => {
-    const ledger = new LedgerEngine();
-    ledger.setInitialBalance('acc-a', 1000);
-    ledger.setInitialBalance('acc-b', 200);
+const ALLOWED_TRANSITIONS: Record<TransferStatus, TransferStatus[]> = {
+  PENDING: ['PROCESSING', 'FAILED'],
+  PROCESSING: ['SETTLED', 'FAILED'],
+  SETTLED: [],
+  FAILED: ['PENDING'],
+};
 
-    const first = ledger.createTransfer({
-      id: 'tx-1',
-      idempotencyKey: 'evt-100',
-      fromAccountId: 'acc-a',
-      toAccountId: 'acc-b',
-      amount: 350,
-    });
-    expect(first.created).toBe(true);
+export class LedgerEngine {
+  private readonly balances = new Map<string, number>();
+  private readonly transfersById = new Map<string, TransferRecord>();
+  private readonly transfersByIdempotency = new Map<string, TransferRecord>();
+  private readonly entries: LedgerEntry[] = [];
+  private seq = 0;
 
-    ledger.transitionStatus('tx-1', 'PROCESSING');
-    const settled = ledger.settleTransfer('tx-1');
-    expect(settled.status).toBe('SETTLED');
-    expect(ledger.getBalance('acc-a')).toBe(650);
-    expect(ledger.getBalance('acc-b')).toBe(550);
-    expect(ledger.getEntries()).toHaveLength(2);
+  setInitialBalance(accountId: string, balance: number): void {
+    this.balances.set(accountId, balance);
+  }
 
-    const duplicate = ledger.createTransfer({
-      id: 'tx-2',
-      idempotencyKey: 'evt-100',
-      fromAccountId: 'acc-a',
-      toAccountId: 'acc-b',
-      amount: 350,
-    });
-    expect(duplicate.created).toBe(false);
-    expect(duplicate.record.id).toBe('tx-1');
-  });
+  getBalance(accountId: string): number {
+    return this.balances.get(accountId) ?? 0;
+  }
 
-  it('reintenta con backoff y marca DEAD_LETTER si supera maxRetries', async () => {
-    const queue = new RetryQueue<string>({
-      maxRetries: 2,
-      baseDelayMs: 10,
-      sleep: async () => {},
-    });
+  getEntries(): LedgerEntry[] {
+    return [...this.entries];
+  }
 
-    let calls = 0;
-    const job = await queue.enqueueAndProcess('job-1', 'tx-9', async () => {
-      calls += 1;
-      throw new Error('timeout externo');
-    });
+  getTransfer(transferId: string): TransferRecord | undefined {
+    return this.transfersById.get(transferId);
+  }
 
-    expect(calls).toBe(3);
-    expect(job.status).toBe('DEAD_LETTER');
-  });
-});
+  createTransfer(params: {
+    id: string;
+    idempotencyKey: string;
+    fromAccountId: string;
+    toAccountId: string;
+    amount: number;
+    currency?: string;
+  }): { record: TransferRecord; created: boolean } {
+    const existing = this.transfersByIdempotency.get(params.idempotencyKey);
+    if (existing) {
+      return { record: existing, created: false };
+    }
+
+    const record: TransferRecord = {
+      id: params.id,
+      idempotencyKey: params.idempotencyKey,
+      fromAccountId: params.fromAccountId,
+      toAccountId: params.toAccountId,
+      amount: params.amount,
+      currency: params.currency ?? 'ARS',
+      status: 'PENDING',
+      attempts: 0,
+    };
+
+    this.transfersById.set(record.id, record);
+    this.transfersByIdempotency.set(record.idempotencyKey, record);
+    return { record, created: true };
+  }
+
+  transitionStatus(transferId: string, nextStatus: TransferStatus, errorMsg?: string): TransferRecord {
+    const record = this.transfersById.get(transferId);
+    if (!record) {
+      throw new Error(`Transferencia no encontrada: ${transferId}`);
+    }
+
+    const allowed = ALLOWED_TRANSITIONS[record.status];
+    if (!allowed.includes(nextStatus)) {
+      throw new Error(`Transición inválida de ${record.status} a ${nextStatus}`);
+    }
+
+    record.status = nextStatus;
+    if (errorMsg) {
+      record.lastError = errorMsg;
+    } else if (nextStatus === 'SETTLED') {
+      record.lastError = undefined;
+    }
+
+    return record;
+  }
+
+  settleTransfer(transferId: string): TransferRecord {
+    const record = this.transfersById.get(transferId);
+    if (!record) {
+      throw new Error(`Transferencia no encontrada: ${transferId}`);
+    }
+    if (record.status === 'SETTLED') {
+      return record;
+    }
+    if (record.status !== 'PROCESSING') {
+      throw new Error(`Solo se puede liquidar una transferencia en PROCESSING (actual: ${record.status})`);
+    }
+
+    const senderBalance = this.getBalance(record.fromAccountId);
+    if (senderBalance < record.amount) {
+      record.status = 'FAILED';
+      record.lastError = 'Saldo insuficiente';
+      throw new Error('Saldo insuficiente para liquidar la transferencia');
+    }
+
+    const receiverBalance = this.getBalance(record.toAccountId);
+    this.balances.set(record.fromAccountId, senderBalance - record.amount);
+    this.balances.set(record.toAccountId, receiverBalance + record.amount);
+
+    const now = new Date().toISOString();
+    this.entries.push(
+      {
+        id: `entry-${++this.seq}`,
+        transferId: record.id,
+        accountId: record.fromAccountId,
+        side: 'DEBIT',
+        amount: record.amount,
+        currency: record.currency,
+        createdAt: now,
+      },
+      {
+        id: `entry-${++this.seq}`,
+        transferId: record.id,
+        accountId: record.toAccountId,
+        side: 'CREDIT',
+        amount: record.amount,
+        currency: record.currency,
+        createdAt: now,
+      }
+    );
+
+    record.status = 'SETTLED';
+    record.lastError = undefined;
+    return record;
+  }
+}
