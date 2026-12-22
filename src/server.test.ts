@@ -27,7 +27,9 @@ function requestJson(
         path,
         method,
         headers: {
-          ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+          ...(payload
+            ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
+            : {}),
           ...headers,
         },
       },
@@ -117,9 +119,7 @@ describe('POST /webhooks/payments integration', () => {
         },
       };
 
-      const raw = JSON.stringify(event);
-      const sig = computeHmacSignature(raw, secret);
-
+      const sig = computeHmacSignature(JSON.stringify(event), secret);
       const res = await requestJson(server, 'POST', '/webhooks/payments', event, {
         'x-signature-256': sig,
       });
@@ -148,8 +148,7 @@ describe('POST /webhooks/payments integration', () => {
         },
       };
 
-      const raw = JSON.stringify(event);
-      const sig = computeHmacSignature(raw, secret);
+      const sig = computeHmacSignature(JSON.stringify(event), secret);
 
       const first = await requestJson(server, 'POST', '/webhooks/payments', event, {
         'x-signature-256': sig,
@@ -190,9 +189,7 @@ describe('POST /webhooks/payments integration', () => {
         },
       };
 
-      const raw = JSON.stringify(event);
-      const sig = computeHmacSignature(raw, secret);
-
+      const sig = computeHmacSignature(JSON.stringify(event), secret);
       const res = await requestJson(server, 'POST', '/webhooks/payments', event, {
         'x-signature-256': sig,
       });
