@@ -81,7 +81,11 @@ export class LedgerEngine {
     return { record, created: true };
   }
 
-  transitionStatus(transferId: string, nextStatus: TransferStatus, errorMsg?: string): TransferRecord {
+  transitionStatus(
+    transferId: string,
+    nextStatus: TransferStatus,
+    errorMsg?: string
+  ): TransferRecord {
     const record = this.transfersById.get(transferId);
     if (!record) {
       throw new Error(`Transferencia no encontrada: ${transferId}`);
@@ -111,7 +115,9 @@ export class LedgerEngine {
       return record;
     }
     if (record.status !== 'PROCESSING') {
-      throw new Error(`Solo se puede liquidar una transferencia en PROCESSING (actual: ${record.status})`);
+      throw new Error(
+        `Solo se puede liquidar una transferencia en PROCESSING (actual: ${record.status})`
+      );
     }
 
     const senderBalance = this.getBalance(record.fromAccountId);
