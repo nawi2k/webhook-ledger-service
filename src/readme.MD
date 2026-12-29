@@ -1,8 +1,4 @@
-# webhook-ledger-service!!!!!!
-Microservicio backend en TypeScript + Express + Zod + Jest + Prisma para recibir webhooks con firma HMAC-SHA256, deduplicar por `eventId`, reintentar con *backoff* exponencial (`DEAD_LETTER`) y liquidar transferencias con doble entrada (`DEBIT` / `CREDIT`).
-
-## Comandos
-- `.\node_modules\.bin\tsc --noEmit`
-- `npm test`
-- `npm run build`
-- `docker compose up --build`
+## Arquitectura
+- **Ingesta y seguridad (`src/modules/webhooks/hmacVerifier.ts`)**: valida `x-signature-256` con HMAC-SHA256 (`timingSafeEqual`), esquema con Zod y ventana de frescura de *timestamp*.
+- **Cola con reintentos (`src/modules/queue/retryQueue.ts`)**: reintenta fallos transitorios con *backoff* exponencial (`baseDelayMs * 2^(attempt-1)`) y deriva a `DEAD_LETTER` al agotar `maxRetries`.
+- **Ledger y reconciliación (`src/modules/ledger/ledgerEngine.ts`, `reconciler.ts`, `prismaLedgerStore.ts`)**: idempotencia por `eventId`, máquina de estados estricta, asientos `DEBIT`/`CREDIT` equilibrados y auditoría vía `GET /ledger/reconcile`.
